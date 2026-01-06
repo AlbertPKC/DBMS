@@ -1,0 +1,129 @@
+sudo apt install curl
+sudo apt install nano
+curl https://install.citusdata.com/community/deb.sh | sudo bash
+sudo apt-get -y install postgresql-17-citus-13.0
+sudo pg_conftool 17 main set shared_preload_libraries citus
+sudo pg_conftool 17 main set listen_addresses '*'
+sudo nano /etc/postgresql/17/main/pg_hba.conf
+sudo service postgresql restart
+sudo update-rc.d postgresql enable
+sudo -i -u postgres psql -c "CREATE EXTENSION citus;"
+
+sudo -i -u postgres psql -c \
+  "SELECT citus_set_coordinator_host('10.0.2.2', 5432);"
+
+sudo -i -u postgres psql -c "SELECT * from citus_add_node('10.0.2.3', 5432);"
+sudo -i -u postgres psql -c "SELECT * from citus_add_node('10.0.2.15', 5432);"
+
+sudo -i -u postgres
+psql
+
+CREATE TABLE orders (
+    o_orderkey       BIGINT NOT NULL,
+    o_custkey        INT NOT NULL,
+    o_orderstatus    CHAR(1) NOT NULL,
+    o_totalprice     DECIMAL(15,2) NOT NULL,
+    o_orderdate      DATE NOT NULL,
+    o_orderpriority  CHAR(15) NOT NULL,
+    o_clerk          CHAR(15) NOT NULL,
+    o_shippriority   INT NOT NULL,
+    o_comment        VARCHAR(79) NOT NULL,
+    PRIMARY KEY (o_orderkey)
+);
+
+CREATE TABLE lineitem (
+    l_orderkey    BIGINT NOT NULL,
+    l_partkey     INT NOT NULL,
+    l_suppkey     INT NOT NULL,
+    l_linenumber  INT NOT NULL,
+    l_quantity    DECIMAL(15,2) NOT NULL,
+    l_extendedprice  DECIMAL(15,2) NOT NULL,
+    l_discount    DECIMAL(15,2) NOT NULL,
+    l_tax         DECIMAL(15,2) NOT NULL,
+    l_returnflag  CHAR(1) NOT NULL,
+    l_linestatus  CHAR(1) NOT NULL,
+    l_shipdate    DATE NOT NULL,
+    l_commitdate  DATE NOT NULL,
+    l_receiptdate DATE NOT NULL,
+    l_shipinstructions CHAR(25) NOT NULL,
+    l_shipmode    CHAR(10) NOT NULL,
+    l_comment     VARCHAR(44) NOT NULL,
+    PRIMARY KEY (l_orderkey, l_linenumber)
+);
+
+# In the directory where your .tbl files are located
+for f in *.tbl; do sed 's/|$//' "$f" > "${f%.tbl}.csv"; done
+
+-- Import Orders
+\copy orders FROM 'orders.csv' WITH (FORMAT csv, DELIMITER '|');
+
+-- Import Lineitem
+\copy lineitem FROM 'lineitem.csv' WITH (FORMAT csv, DELIMITER '|');
+
+SELECT create_distributed_table('orders', 'o_orderkey');
+SELECT create_distributed_table('lineitem', 'l_orderkey');
+
+---------------------------------------------------------
+-- TEST 1: Point Lookup (Specific Customer Orders)
+---------------------------------------------------------
+
+-- A. Baseline (Scan)
+EXPLAIN ANALYZE SELECT * FROM orders WHERE o_custkey = 12345;
+
+-- B. B-Tree
+CREATE INDEX idx_orders_custkey_btree ON orders USING btree (o_custkey);
+EXPLAIN ANALYZE SELECT * FROM orders WHERE o_custkey = 12345;
+DROP INDEX idx_orders_custkey_btree;
+
+-- C. Hashing
+CREATE INDEX idx_orders_custkey_hash ON orders USING hash (o_custkey);
+EXPLAIN ANALYZE SELECT * FROM orders WHERE o_custkey = 12345;
+DROP INDEX idx_orders_custkey_hash;
+
+
+---------------------------------------------------------
+-- TEST 2: Range Query (Orders in a Date Range)
+---------------------------------------------------------
+
+-- A. Baseline
+EXPLAIN ANALYZE SELECT count(*) FROM orders WHERE o_orderdate BETWEEN '1995-01-01' AND '1995-03-31';
+
+-- B. B-Tree (Excellent for ranges)
+CREATE INDEX idx_orders_date_btree ON orders USING btree (o_orderdate);
+EXPLAIN ANALYZE SELECT count(*) FROM orders WHERE o_orderdate BETWEEN '1995-01-01' AND '1995-03-31';
+DROP INDEX idx_orders_date_btree;
+
+-- C. Hashing (Ineffective for ranges - will likely force a Seq Scan)
+CREATE INDEX idx_orders_date_hash ON orders USING hash (o_orderdate);
+EXPLAIN ANALYZE SELECT count(*) FROM orders WHERE o_orderdate BETWEEN '1995-01-01' AND '1995-03-31';
+DROP INDEX idx_orders_date_hash;
+
+
+---------------------------------------------------------
+-- TEST 3: Distributed Join (Orders joined with Lineitems)
+---------------------------------------------------------
+
+-- A. Baseline
+EXPLAIN ANALYZE 
+SELECT o_orderkey, l_extendedprice 
+FROM orders 
+JOIN lineitem ON o_orderkey = l_orderkey 
+WHERE o_orderkey = 987654;
+
+-- B. B-Tree 
+CREATE INDEX idx_lineitem_orderkey_btree ON lineitem USING btree (l_orderkey);
+EXPLAIN ANALYZE 
+SELECT o_orderkey, l_extendedprice 
+FROM orders 
+JOIN lineitem ON o_orderkey = l_orderkey 
+WHERE o_orderkey = 987654;
+DROP INDEX idx_lineitem_orderkey_btree;
+
+-- C. Hashing
+CREATE INDEX idx_lineitem_orderkey_hash ON lineitem USING hash (l_orderkey);
+EXPLAIN ANALYZE 
+SELECT o_orderkey, l_extendedprice 
+FROM orders 
+JOIN lineitem ON o_orderkey = l_orderkey 
+WHERE o_orderkey = 987654;
+DROP INDEX idx_lineitem_orderkey_hash;
